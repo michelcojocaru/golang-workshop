@@ -1,0 +1,23 @@
+
+==================================================
+K6 Load Test Results - Interest Service
+==================================================
+
+Test Duration: 181.6s
+Total Requests: 11118
+
+HTTP Metrics:
+  - Requests/sec: 61.21
+  - Success Rate: 100.00%
+  - Avg Duration: 0.55ms
+  - p95 Duration: 1.43ms
+  - p99 Duration: 0.00ms
+
+VU Metrics:
+  - Max VUs: 100
+  - Iterations: 2625
+
+Custom Metrics:
+  - Error Rate: 0.00%
+
+==================================================

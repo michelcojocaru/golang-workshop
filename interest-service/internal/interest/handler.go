@@ -7,8 +7,15 @@ import (
 	"net/http"
 	"strings"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/michelcojocaru/piggybank-interest-service/pkg/models"
 )
+
+// tracer is the OpenTelemetry tracer used by all handlers
+var tracer = otel.Tracer("interest-service/handlers")
 
 // Policies stores all interest policies in memory (key = policy ID)
 var Policies = map[string]models.InterestPolicy{
@@ -52,6 +59,10 @@ func sendError(w http.ResponseWriter, status int, message string) {
 
 // HandleHealth checks if the server is running
 func HandleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.String("health.status", "healthy"))
+
 	sendJSON(w, http.StatusOK, map[string]string{
 		"status":  "healthy",
 		"service": "interest-service",
@@ -60,13 +71,19 @@ func HandleHealth(w http.ResponseWriter, r *http.Request) {
 
 // HandlePolicies handles GET (list all) and POST (create) for /api/v1/policies
 func HandlePolicies(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
 	switch r.Method {
 	case "GET":
 		// Return all policies as a list
+		_, span := tracer.Start(ctx, "db.query.policies.list")
 		allPolicies := make([]models.InterestPolicy, 0)
 		for _, p := range Policies {
 			allPolicies = append(allPolicies, p)
 		}
+		span.SetAttributes(attribute.Int("db.result_count", len(allPolicies)))
+		span.End()
+
 		sendJSON(w, http.StatusOK, allPolicies)
 
 	case "POST":
@@ -91,7 +108,11 @@ func HandlePolicies(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Save the new policy
+		_, span := tracer.Start(ctx, "db.insert.policy")
+		span.SetAttributes(attribute.String("policy.id", newPolicy.ID))
 		Policies[newPolicy.ID] = newPolicy
+		span.End()
+
 		sendJSON(w, http.StatusCreated, newPolicy)
 
 	default:
@@ -101,6 +122,7 @@ func HandlePolicies(w http.ResponseWriter, r *http.Request) {
 
 // HandlePolicyByID handles GET, PUT, DELETE for /api/v1/policies/{id}
 func HandlePolicyByID(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	// Extract the policy ID from the URL path
 	id := strings.TrimPrefix(r.URL.Path, "/api/v1/policies/")
 
@@ -109,10 +131,18 @@ func HandlePolicyByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Add policy ID to parent span
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.String("policy.id", id))
+
 	switch r.Method {
 	case "GET":
 		// Return a single policy by ID
+		_, dbSpan := tracer.Start(ctx, "db.query.policy.byId")
 		policy, exists := Policies[id]
+		dbSpan.SetAttributes(attribute.Bool("db.found", exists))
+		dbSpan.End()
+
 		if !exists {
 			sendError(w, http.StatusNotFound, "Policy not found")
 			return
@@ -134,8 +164,12 @@ func HandlePolicyByID(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Keep the ID from the URL
+		_, dbSpan := tracer.Start(ctx, "db.update.policy")
 		updatedPolicy.ID = id
 		Policies[id] = updatedPolicy
+		dbSpan.SetAttributes(attribute.String("policy.id", id))
+		dbSpan.End()
+
 		sendJSON(w, http.StatusOK, updatedPolicy)
 
 	case "DELETE":
@@ -145,7 +179,11 @@ func HandlePolicyByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		_, dbSpan := tracer.Start(ctx, "db.delete.policy")
 		delete(Policies, id)
+		dbSpan.SetAttributes(attribute.String("policy.id", id))
+		dbSpan.End()
+
 		w.WriteHeader(http.StatusNoContent) // 204 - success with no content
 
 	default:
@@ -155,6 +193,8 @@ func HandlePolicyByID(w http.ResponseWriter, r *http.Request) {
 
 // HandleCalculate calculates interest for a given account and policy
 func HandleCalculate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
 	if r.Method != "POST" {
 		sendError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
@@ -167,8 +207,21 @@ func HandleCalculate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Add request attributes to parent span
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(
+		attribute.String("calc.account_id", req.AccountID),
+		attribute.String("calc.policy_id", req.PolicyID),
+		attribute.Float64("calc.balance", req.Balance),
+		attribute.Int("calc.days", req.Days),
+	)
+
 	// Find the policy
+	_, dbSpan := tracer.Start(ctx, "db.query.policy.forCalc")
 	policy, exists := Policies[req.PolicyID]
+	dbSpan.SetAttributes(attribute.Bool("db.found", exists))
+	dbSpan.End()
+
 	if !exists {
 		sendError(w, http.StatusNotFound, "Policy not found")
 		return
@@ -181,6 +234,7 @@ func HandleCalculate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Calculate interest using formula: Principal * (Rate/100) * (Days/365)
+	_, calcSpan := tracer.Start(ctx, "business.calculateInterest")
 	annualRate := policy.Rate / 100.0
 	dailyRate := annualRate / 365.0
 	interestAmount := req.Balance * dailyRate * float64(req.Days)
@@ -193,6 +247,12 @@ func HandleCalculate(w http.ResponseWriter, r *http.Request) {
 		PolicyApplied:  policy.Name,
 		AnnualRate:     policy.Rate,
 	}
+	calcSpan.SetAttributes(
+		attribute.Float64("calc.interest_amount", interestAmount),
+		attribute.Float64("calc.new_balance", response.NewBalance),
+		attribute.String("calc.policy_applied", policy.Name),
+	)
+	calcSpan.End()
 
 	sendJSON(w, http.StatusOK, response)
 }
